@@ -8,11 +8,16 @@ Every POLL seconds it asks two questions:
 
 and keeps each side's availability in step with the other:
   - rented on Paralon      -> take it off the other marketplace
-  - busy elsewhere         -> take it off Paralon (PATCH available=false)
+  - busy elsewhere         -> pause it on Paralon (POST /nodes/{id}/reclaim:
+                              rentals and Paralon's inference both stop)
   - free on both           -> put it back on both
 
 Both rented at once (each started inside the same poll window) is the one
 case left; see resolve_conflict().
+
+Run it on a spot node: on an on-demand node there is no reclaim, and
+Paralon's inference keeps running on the GPU while the other marketplace
+has the machine.
 
 Needs: Python 3.8+, `pip install requests`, a Paralon key with the My nodes
 permission in PARALON_API_KEY, and the node id in PARALON_NODE_ID.
@@ -68,8 +73,27 @@ def paralon_node() -> dict:
     return r.json()
 
 
-def set_available_paralon(available: bool) -> dict:
-    r = requests.patch(f"{API}/nodes/{NODE}", headers=H, json={"available": available}, timeout=30)
+def pause_paralon(node: dict) -> None:
+    """Free the machine for the other marketplace.
+
+    On a spot node, reclaim: the same as Pause on the dashboard. Rentals stop,
+    and so does Paralon's inference, which frees the GPU memory. PATCH
+    {"available": false} alone would stop rentals only, with the inference
+    still holding the card.
+    """
+    if node.get("spot"):
+        r = requests.post(f"{API}/nodes/{NODE}/reclaim", headers=H, timeout=30)
+        r.raise_for_status()
+        log("busy elsewhere: paused on Paralon (rentals and inference off)")
+    else:
+        r = requests.patch(f"{API}/nodes/{NODE}", headers=H, json={"available": False}, timeout=30)
+        r.raise_for_status()
+        log("busy elsewhere: off the Paralon market; on-demand node, Paralon's inference keeps "
+            "running on the GPU (make the node spot to free it)")
+
+
+def resume_paralon() -> dict:
+    r = requests.patch(f"{API}/nodes/{NODE}", headers=H, json={"available": True}, timeout=30)
     r.raise_for_status()
     return r.json()
 
@@ -108,11 +132,10 @@ def step(state: dict) -> None:
             state["other_listed"] = False
     elif elsewhere:
         if node["available"]:
-            set_available_paralon(False)
-            log("busy elsewhere: off the Paralon market")
+            pause_paralon(node)
     else:
         if not node["available"]:
-            set_available_paralon(True)
+            resume_paralon()
             log("free: back on the Paralon market")
         if not state.get("other_listed", True):
             set_available_elsewhere(True)
